@@ -1,0 +1,76 @@
+name: Daily Supabase Backup
+
+on:
+  schedule:
+    - cron: '0 3 * * *'  # 3am UTC todos los días
+  workflow_dispatch:       # Para correrlo manualmente
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get install -y postgresql-client
+          pip install google-api-python-client google-auth --quiet
+
+      - name: Export tables as CSV
+        env:
+          DATABASE_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          mkdir -p backups
+          TABLES=$(psql "$DATABASE_URL" -t -c \
+            "SELECT tablename FROM pg_tables WHERE schemaname='public';")
+          for TABLE in $TABLES; do
+            TABLE=$(echo $TABLE | xargs)  # trim whitespace
+            echo "Exportando $TABLE..."
+            psql "$DATABASE_URL" -c "\COPY $TABLE TO 'backups/$TABLE.csv' WITH CSV HEADER"
+          done
+
+      - name: Upload to Google Drive
+        env:
+          GDRIVE_SA_CREDENTIALS: ${{ secrets.GDRIVE_SA_CREDENTIALS }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+        run: |
+          python3 << 'EOF'
+          import os, json
+          from datetime import datetime
+          from google.oauth2 import service_account
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaFileUpload
+
+          creds = service_account.Credentials.from_service_account_info(
+              json.loads(os.environ['GDRIVE_SA_CREDENTIALS']),
+              scopes=['https://www.googleapis.com/auth/drive']
+          )
+          service = build('drive', 'v3', credentials=creds)
+          parent_id = os.environ['GDRIVE_FOLDER_ID']
+          date_str = datetime.utcnow().strftime('%Y-%m-%d')
+
+          # Crear subcarpeta con la fecha
+          folder = service.files().create(
+              body={'name': date_str, 'mimeType': 'application/vnd.google-apps.folder', 'parents': [parent_id]},
+              fields='id'
+          ).execute()
+
+          # Subir cada CSV
+          for filename in os.listdir('backups'):
+              if not filename.endswith('.csv'): continue
+              filepath = f'backups/{filename}'
+              service.files().create(
+                  body={'name': filename, 'parents': [folder['id']]},
+                  media_body=MediaFileUpload(filepath, mimetype='text/csv'),
+                  fields='id'
+              ).execute()
+              print(f'Subido: {filename}')
+
+          print('Backup completado!')
+          EOF
+
+      # --- KEEP ALIVE (evita que Supabase pause el proyecto) ---
+      - name: Keep Supabase alive
+        env:
+          DATABASE_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          psql "$DATABASE_URL" -c "SELECT 1"
